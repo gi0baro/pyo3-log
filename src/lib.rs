@@ -1,4 +1,3 @@
-#![forbid(unsafe_code)]
 #![doc(
     html_root_url = "https://docs.rs/pyo3-log/0.2.1/pyo3-log/",
     test(attr(deny(warnings))),
@@ -184,6 +183,7 @@
 
 use std::cmp;
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -242,14 +242,27 @@ pub enum Caching {
 #[derive(Debug)]
 struct CacheEntry {
     filter: LevelFilter,
-    logger: Py<PyAny>,
+    logger: ManuallyDrop<Py<PyAny>>,
+}
+
+impl Drop for CacheEntry {
+    /// Cache nodes are handed out to threads that are not attached to the interpreter, and any
+    /// of them can end up with the last reference to an entry once the cache has moved on.
+    /// Dropping a Python object like that aborts under `pyo3_disable_reference_pool`, so the
+    /// logger is only released while attached, and leaked when the interpreter is unavailable.
+    fn drop(&mut self) {
+        Python::try_attach(|_py| {
+            // SAFETY: `self` is being dropped, the field is never used again.
+            unsafe { ManuallyDrop::drop(&mut self.logger) }
+        });
+    }
 }
 
 impl CacheEntry {
     fn clone_ref(&self, py: Python<'_>) -> Self {
         CacheEntry {
             filter: self.filter,
-            logger: self.logger.clone_ref(py),
+            logger: ManuallyDrop::new(self.logger.clone_ref(py)),
         }
     }
 }
@@ -451,7 +464,7 @@ impl Logger {
         let cached_logger = cache
             .as_ref()
             .and_then(|node| node.local.as_ref())
-            .map(|local| &local.logger);
+            .map(|local| &*local.logger);
         let (logger, cached) = match cached_logger {
             Some(cached) => (cached.bind(py).clone(), true),
             None => (
@@ -606,7 +619,10 @@ impl Log for Logger {
                                 }),
                         };
 
-                        let entry = CacheEntry { filter, logger };
+                        let entry = CacheEntry {
+                            filter,
+                            logger: ManuallyDrop::new(logger),
+                        };
                         self.store_to_cache(py, record.target(), entry);
                     }
                     Ok(None) => (),
@@ -710,5 +726,25 @@ mod tests {
             LevelFilter::Debug
         );
         assert_eq!(logger.filter_for("other"), LevelFilter::Warn);
+    }
+
+    #[test]
+    fn reset_while_detached() {
+        let logger = Logger::default();
+        logger.log(
+            &Record::builder()
+                .args(format_args!("cached"))
+                .level(Level::Info)
+                .target("reset_while_detached")
+                .build(),
+        );
+        assert!(logger
+            .lookup("reset_while_detached")
+            .is_some_and(|node| node.local.is_some()));
+
+        logger.reset_handle().reset();
+
+        // The logger itself owns Python objects.
+        Python::attach(|_py| drop(logger));
     }
 }
